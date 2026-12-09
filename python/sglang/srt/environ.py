@@ -1206,6 +1206,10 @@ class Envs:
     # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
     SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
     SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
+    # run the Mega-mHC seams on aiter's HIP kernel instead of FlyDSL (bf16 / mxfp8 outputs)
+    SGLANG_HIP_DSV41_MEGA_MHC_HIP = EnvBool(False)
+    # decode / verify attention also does the inverse RoPE and block32 wo_a mxfp8 quant
+    SGLANG_HIP_DSV41_FUSED_ATTN_WO_A = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.

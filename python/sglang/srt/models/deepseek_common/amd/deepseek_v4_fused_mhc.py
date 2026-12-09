@@ -558,6 +558,21 @@ def can_use_mega_mhc(
     )
 
 
+_HIP_MEGA_MHC = _is_gfx95_supported and envs.SGLANG_HIP_DSV41_MEGA_MHC_HIP.get()
+# hc_fn data_ptr -> its aiter HIP Mega-mHC pack, made once per weight
+_HIP_MEGA_MHC_FN = {}
+
+
+def _hip_mega_mhc_fn(hc_fn: torch.Tensor) -> torch.Tensor:
+    packed = _HIP_MEGA_MHC_FN.get(hc_fn.data_ptr())
+    if packed is None:
+        from aiter.ops.mega_mhc import mega_mhc_shuffle_fn
+
+        packed = mega_mhc_shuffle_fn(hc_fn)
+        _HIP_MEGA_MHC_FN[hc_fn.data_ptr()] = packed
+    return packed
+
+
 def _mega_mhc(
     layer,
     x: Optional[torch.Tensor],
@@ -574,6 +589,32 @@ def _mega_mhc(
     from aiter.ops.flydsl import flydsl_mega_mhc
 
     has_post = x is not None
+    if _HIP_MEGA_MHC and out_dtype in ("bf16", "mxfp8"):
+        # aiter's HIP kernel of the same seam (it has no fp8_grid output)
+        from aiter.ops.mega_mhc import mega_mhc
+
+        new_residual, post_out, comb_out, layer_input, next_pre = mega_mhc(
+            residual,
+            _hip_mega_mhc_fn(hc_fn),
+            hc_scale.float().contiguous(),
+            hc_base.float().contiguous(),
+            layer.rms_norm_eps,
+            layer.hc_eps,
+            layer.hc_eps,
+            2.0,
+            layer.hc_sinkhorn_iters,
+            pre_prev.contiguous() if pre_prev is not None else None,
+            x,
+            post.contiguous().float() if has_post else None,
+            comb.contiguous().float() if has_post else None,
+            norm.weight.data,
+            norm.variance_epsilon,
+            residual_out=torch.empty_like(residual) if has_post else None,
+            w_preshuffle_bf16=True,
+            out_dtype=out_dtype,
+        )
+        mixes = HcMixes(next_pre, post_out.view(-1, 4), comb_out)
+        return new_residual, layer_input, mixes
     new_residual, post_out, comb_out, layer_input, next_pre = flydsl_mega_mhc(
         residual,
         hc_fn,
