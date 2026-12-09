@@ -158,9 +158,12 @@ def _two_source_csr(
     extra_indices: Optional[torch.Tensor],
     extra_topk_length: Optional[torch.Tensor],
     csr_cache: Optional[dict],
+    compress_ratio: Optional[int] = None,
 ):
     """((swa values, scales, CSR indices, indptr), (compressed ...)): the SWA cache as the
-    extend source, the compressed cache (or an empty list on the SWA rows) as the prefix."""
+    extend source, the compressed cache (or an empty list on the SWA rows) as the prefix.
+    With compress_ratio 1 or 2 the compressed lists' CSR is cached under a key led by the
+    ratio, which drop_folded_sparse_indices clears when an index source rewrites them."""
     swa_values, swa_scales = _rows(k_cache)
     key = (
         "opus_swa_csr",
@@ -176,9 +179,21 @@ def _two_source_csr(
     swa_idx, swa_ptr = swa_csr
     if extra_k_cache is not None:
         prefix_values, prefix_scales = _rows(extra_k_cache)
-        prefix_idx, prefix_ptr = dense_to_csr(
-            extra_indices.reshape(n, -1), extra_topk_length
-        )
+        topk_key = None
+        if csr_cache is not None and compress_ratio in (1, 2):
+            topk_key = (
+                compress_ratio,
+                "opus_topk_csr",
+                extra_indices.data_ptr(),
+                tuple(extra_indices.shape),
+                extra_topk_length.data_ptr(),
+            )
+        topk_csr = csr_cache.get(topk_key) if topk_key is not None else None
+        if topk_csr is None:
+            topk_csr = dense_to_csr(extra_indices.reshape(n, -1), extra_topk_length)
+            if topk_key is not None:
+                csr_cache[topk_key] = topk_csr
+        prefix_idx, prefix_ptr = topk_csr
     else:
         prefix_values, prefix_scales = swa_values, swa_scales
         prefix_idx = swa_idx[:1]
@@ -238,6 +253,7 @@ def opus_v41_fused_attention_rope_cast(
     extra_topk_length: Optional[torch.Tensor] = None,
     csr_cache: Optional[dict] = None,
     q_is_rotated: bool = True,
+    compress_ratio: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """opus_v41_sparse_attention followed by the wo_a front end in one aiter launch:
     returns the inverse-RoPE'd attention output as fp8 [n, h/8, 4096] codes and uint8
@@ -262,6 +278,7 @@ def opus_v41_fused_attention_rope_cast(
         extra_indices,
         extra_topk_length,
         csr_cache,
+        compress_ratio,
     )
     out, out_scale, _ = aiter_fused_norm_rope_attn_rope_cast()(
         q.contiguous(),
@@ -304,6 +321,7 @@ def opus_v41_sparse_attention(
     extra_topk_length: Optional[torch.Tensor] = None,
     csr_cache: Optional[dict] = None,
     q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    compress_ratio: Optional[int] = None,
 ) -> torch.Tensor:
     """q [n, h, 512] bf16 over the first topk_length[t] slots of indices[t] in the SWA
     cache, then those of extra_indices[t] in the compressed cache; returns [n, h, 512] bf16.
@@ -334,6 +352,7 @@ def opus_v41_sparse_attention(
         extra_indices,
         extra_topk_length,
         csr_cache,
+        compress_ratio,
     )
     return mla_sparse_prefill_v41(
         q8,

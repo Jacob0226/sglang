@@ -1210,6 +1210,8 @@ class Envs:
     SGLANG_HIP_DSV41_MEGA_MHC_HIP = EnvBool(False)
     # decode / verify attention also does the inverse RoPE and block32 wo_a mxfp8 quant
     SGLANG_HIP_DSV41_FUSED_ATTN_WO_A = EnvBool(False)
+    # decode / verify attention builds a ratio's top-k CSR once per index source, not per layer
+    SGLANG_HIP_DSV41_TOPK_CSR_CACHE = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
