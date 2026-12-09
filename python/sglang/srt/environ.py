@@ -770,6 +770,13 @@ class Envs:
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
+    # --prefill-delayer-mode coalesce, load-adaptive prefill budget (0 = off): coalesce toward
+    # and prefill BASE tokens a rank, the whole --chunked-prefill-size when some DP rank has
+    # >= HI_TOKENS uncached tokens waiting (0 = 3 x BASE) or a request waiting >= WAIT_MS
+    # (0 = no wait trigger), or when nothing is decoding.
+    SGLANG_PREFILL_ADAPTIVE_CHUNK_BASE = EnvInt(0)
+    SGLANG_PREFILL_ADAPTIVE_CHUNK_HI_TOKENS = EnvInt(0)
+    SGLANG_PREFILL_ADAPTIVE_CHUNK_WAIT_MS = EnvInt(2000)
 
     # ===================================================================
     # Scheduler polling, timeouts, and output
@@ -1194,6 +1201,11 @@ class Envs:
     # The same routed MXFP8 gather for SUM_LEN (prefill / extend) steps on the variable-length
     # gatherv path (SGLANG_DP_USE_GATHERV); replaces SGLANG_ENABLE_DP_GATHER_FP8 for routed MoE layers.
     SGLANG_HIP_DP_ROUTED_MXFP8_GATHER_PREFILL = EnvBool(False)
+    # gfx950 DeepSeek-V4.1 fused mHC boundary: run each sublayer seam (hc_post, the delayed
+    # pre-collapse, the mixing stats + sinkhorn, the RMSNorm and its fp8 operand) as one
+    # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
+    SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
+    SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1455,6 +1467,7 @@ class Envs:
     SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE = EnvBool(False)
     SGLANG_FP8_IGNORED_LAYERS = EnvStr("")
     SGLANG_FP4_IGNORED_LAYERS = EnvStr("")
+    SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
 
     # ===================================================================
     # Humming quantization
@@ -1621,6 +1634,19 @@ class Envs:
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT = EnvBool(False)
     # Debug: cross-check every DeepGEMM matmul against the Triton kernel.
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_COMPARISON_TEST = EnvBool(False)
+    SGLANG_SAIL_DEEPGEMM_DENSE = EnvBool(False)
+    SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
+    # Repack MXFP4 experts into the Marlin layout and run BF16 activations; kept
+    # separate from the native W4A4 path.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16 = EnvBool(False)
+    # Consume MXFP4 weights and MMA scales directly; mutually exclusive with the
+    # Marlin/VALU mode above.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
+    # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
+    SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
+    # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
+    # SiLU+Mul with per-token fp8 quantization; set to 0 to fall back to Triton.
+    SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1750,6 +1776,12 @@ class Envs:
     # Force dynamic Waterfill with runtime EP all-reduce instead of the default
     # static local-batch path.
     SGLANG_DISABLE_STATIC_WATERFILL = EnvBool(False)
+    SGLANG_SAIL_DEEPEP_RECV_HOOK = EnvBool(True)
+    # Toggle for MNNVL FABRIC support in SAIL DeepEP.
+    SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED = EnvBool(True)
+    SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT = EnvInt(1000)
+
+    # NIXL-EP
     SGLANG_NIXL_EP_BF16_DISPATCH = EnvBool(False)
     # Unset, mooncake sends fp8, which cannot feed a deep_gemm runner on BF16 weights.
     SGLANG_MOONCAKE_EP_BF16_DISPATCH = EnvBool(False)
@@ -2279,6 +2311,8 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Debug: compare every staged engram layer with the table lookup (one sync a layer).
+    SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -2335,6 +2369,10 @@ class Envs:
     # Debug: also score each OPUS prefill chunk with the FlyDSL kernel and log the max difference
     # (of the row max) and NaN count inside the rows' windows; the top-k still takes OPUS's logits.
     SGLANG_DEBUG_FP4_INDEXER_OPUS = EnvBool(False)
+    # V4.1 interleaved aiter_sparse attention, from MIN_TOKENS rows: the query RoPE moves from
+    # the K store launch into the attention's q MXFP8 quant (q read once); bit-equal.
+    SGLANG_HIP_DSV41_Q_ROPE_QUANT = EnvBool(False)
+    SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS = EnvInt(4096)
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
@@ -2344,6 +2382,18 @@ class Envs:
     # Encoder SWA replay on HIP: decode and target-verify read and write the
     # per-request SWA ring in place; only prefill/extend stage it in the workspace.
     SGLANG_HIP_REQUEST_WINDOW_DIRECT = EnvBool(True)
+    # gfx950 shared-expert SwiGLU + MXFP8 quant (the native / aiter down_proj operand) on the
+    # FlyDSL flat-chunk kernel instead of Triton, from MIN_M rows; bit-equal output.
+    SGLANG_HIP_SILU_MXFP8_FLYDSL = EnvBool(False)
+    SGLANG_HIP_SILU_MXFP8_FLYDSL_MIN_M = EnvInt(0)
+    # V4.1 prefill indexer paged top-512, from MIN_ROWS rows of at least MIN_WIDTH scores: aiter's
+    # stable one-block radix top-k + a page map instead of top-k v2 (same index set a row, another
+    # order). Narrower planes stay on v2, which is faster there.
+    SGLANG_HIP_DSV41_RADIX_TOPK = EnvBool(False)
+    SGLANG_HIP_DSV41_RADIX_TOPK_MIN_ROWS = EnvInt(2048)
+    SGLANG_HIP_DSV41_RADIX_TOPK_MIN_WIDTH = EnvInt(40960)
+    # Debug: run both top-k paths on every radix call and log rows whose index sets differ.
+    SGLANG_DEBUG_DSV41_RADIX_TOPK = EnvBool(False)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
@@ -2415,6 +2465,10 @@ class Envs:
     SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # DSV4 HIP decode round: the replay metadata loads (req pool indices, seq lens,
+    # cache locations) and the spec-decode KV length loads run as one small_field_copy
+    # launch each instead of one copy per field.
+    SGLANG_OPT_DSV41_LEAN_ROUND_COPIES = EnvBool(False)
     # DSpark static verify: an all-sampled step (no top-k / top-p) replays its
     # sampling accept and commits as a CUDA graph right after the verify graph.
     SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH = EnvBool(
@@ -2554,6 +2608,8 @@ class Envs:
     # ===================================================================
     # Muse Spark
     # ===================================================================
+    # Muse Spark Hopper (SM90) kernels; off: the stock paths.
+    SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each

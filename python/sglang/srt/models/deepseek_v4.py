@@ -90,7 +90,9 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_reduce,
+    dp_attn_tp_shard,
     dp_gather_replicate,
+    dp_shard_sizes,
     dp_slot_in,
     get_global_dp_buffer_len,
     is_allocation_symmetric,
@@ -393,31 +395,6 @@ def _flashinfer_hc_pre(
 
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-
-
-def _tbo_collective_sizes(
-    rank_sizes: List[int], attn_tp_size: int
-) -> Tuple[List[int], List[int]]:
-    # Collapse attention-TP replicas into DP counts and split each count into TP shards.
-    if attn_tp_size < 1 or len(rank_sizes) % attn_tp_size != 0:
-        raise ValueError(f"Invalid TBO topology: {len(rank_sizes)=}, {attn_tp_size=}")
-
-    dp_sizes = []
-    tp_sizes = []
-    for start in range(0, len(rank_sizes), attn_tp_size):
-        replicas = rank_sizes[start : start + attn_tp_size]
-        if any(size != replicas[0] for size in replicas):
-            raise ValueError(f"TBO token counts differ within attention TP: {replicas}")
-        if replicas[0] % attn_tp_size != 0:
-            raise ValueError(
-                f"TBO token count {replicas[0]} is not divisible by "
-                f"attention TP size {attn_tp_size}"
-            )
-        dp_sizes.append(replicas[0])
-        tp_sizes.extend([replicas[0] // attn_tp_size] * attn_tp_size)
-    return dp_sizes, tp_sizes
-
-
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
@@ -2546,8 +2523,15 @@ class MQALayer(MqaAttentionBase):
         else:
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
             if _is_hip:
-                q, q_lora, fuse_q_rope = _hip.compute_q_b(
-                    self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
+                q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
+                    self,
+                    q_lora,
+                    q_for_wqb,
+                    positions,
+                    q_out,
+                    unified,
+                    use_cp,
+                    forward_batch,
                 )
             else:
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
@@ -2867,6 +2851,7 @@ class MQALayer(MqaAttentionBase):
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
+        q_rope_freqs = None
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
@@ -2909,6 +2894,7 @@ class MQALayer(MqaAttentionBase):
             )
             kv = None
         else:
+            self._hip_q_rope_freqs = None
             q, kv = self._forward_prepare(
                 x,
                 positions,
@@ -2920,6 +2906,8 @@ class MQALayer(MqaAttentionBase):
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
             )
+            # set by _forward_prepare when q comes back unroped for the attention to rope
+            q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
 
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
@@ -2985,6 +2973,7 @@ class MQALayer(MqaAttentionBase):
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+                assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
                     # TRT-LLM returns BF16 even with FP8 queries.
@@ -3020,6 +3009,7 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     # HIP only, for the same reason as rope_kwargs above
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
+                    **({} if q_rope_freqs is None else {"q_rope_freqs": q_rope_freqs}),
                 )
             o = o[:, tp_slice, :]
         o = self._project_wo_a(
@@ -4545,12 +4535,11 @@ class DeepseekV4Model(nn.Module):
             tp_group.all_gather_into_tensor(gathered, local_lens)
             gathered_cpu = gathered.tolist()
             dp_rank = get_parallel().attn_dp_rank
-            attn_tp_rank = get_parallel().attn_tp_rank
             parent_sizes = forward_batch.global_num_tokens_cpu
             parent_dp_offset = sum(parent_sizes[: dp_slot_in(parent_sizes)])
             for idx, child in enumerate(children):
                 rank_sizes = [gathered_cpu[r][idx] for r in range(world)]
-                dp_sizes, tp_sizes = _tbo_collective_sizes(rank_sizes, attn_tp_size)
+                dp_sizes, tp_sizes = dp_shard_sizes(rank_sizes, attn_tp_size)
                 child.global_num_tokens_cpu = dp_sizes
                 child.global_num_tokens_gpu = gathered[::attn_tp_size, idx].contiguous()
                 child.global_dp_buffer_len = sum(dp_sizes)
@@ -4570,15 +4559,14 @@ class DeepseekV4Model(nn.Module):
                     padded_ids = local_ids[:rows]
                 else:
                     padded_ids = local_ids
-                local_ids_shard = padded_ids.tensor_split(attn_tp_size)[
-                    attn_tp_rank
-                ].contiguous()
                 gids = torch.empty(
                     (sum(dp_sizes),),
                     dtype=local_ids.dtype,
                     device=local_ids.device,
                 )
-                tp_group.all_gatherv(local_ids_shard, sizes=tp_sizes, output=gids)
+                tp_group.all_gatherv(
+                    dp_attn_tp_shard(padded_ids, tp_sizes), sizes=tp_sizes, output=gids
+                )
                 child._tbo_global_input_ids = gids
 
         try:
@@ -4845,7 +4833,15 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
 
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
+    if backend.is_none():
+        return True
+    if not backend.is_megamoe():
+        return False
+    # aiter MegaMoEv2 routes vision tokens on ROCm, but not under prefill CP;
+    # MegaMoEGfx1250 does not route them.
+    return _is_cuda or (
+        _is_hip and not _is_gfx1250_supported and get_parallel().attn_cp_size == 1
+    )
 
 
 class DeepseekV4ForCausalLM(
@@ -4907,7 +4903,8 @@ class DeepseekV4ForCausalLM(
             ):
                 raise ValueError(
                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
+                    "MoE A2A requires MegaMoE (CUDA, or aiter MegaMoEv2 on ROCm "
+                    "without CP)"
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)

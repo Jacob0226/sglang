@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import logging
 import math
@@ -84,6 +86,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_gfx942_supported,
+    is_gfx1250_supported,
     is_hip,
     is_musa,
     is_npu,
@@ -102,6 +105,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 _is_gfx942 = is_gfx942_supported()
+_is_gfx1250 = is_gfx1250_supported()
 _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
@@ -274,7 +278,10 @@ if _use_aiter:
     except ImportError:
         raise ImportError("aiter is required when SGLANG_USE_AITER is set to True")
     from sglang.kernels.ops.gemm.router_gemv_hip import rocm_router_reduce_partials
-    from sglang.kernels.ops.moe.rocm_router_gate import rocm_router_gate
+    from sglang.kernels.ops.moe.rocm_router_gate import (
+        rocm_router_gate,
+        rocm_router_gate_supports,
+    )
 if _is_musa:
     try:
         from mate import moe_fused_gate
@@ -1650,15 +1657,18 @@ def biased_topk_jit_kernel_impl(
     router_logits_partials: Optional[torch.Tensor] = None,
     num_shared_append: int = 0,
     dp_real_rows: Optional[torch.Tensor] = None,
+    padded_id: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """num_shared_append is only workable when router_logits_partials is not None
-    and it is only used by rocm_router_gate"""
+    and it is only used by rocm_router_gate. padded_id also takes the aiter gate to
+    rocm_router_gate, which writes it, with weight 0, into the rows from
+    num_token_non_padded on"""
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
     assert num_shared_append == 0 or router_logits_partials is not None
 
     if _use_aiter and scoring_func == "sqrtsoftplus" and num_fused_shared_experts == 0:
         assert packed_out is None, "aiter topk_gating cannot emit packed ids"
-        if router_logits_partials is not None:
+        if router_logits_partials is not None or padded_id is not None:
             # ROCm decode router: split-K reduce + gate in one launch
             return rocm_router_gate(
                 gating_output,
@@ -1668,6 +1678,10 @@ def biased_topk_jit_kernel_impl(
                 routed_scaling_factor,
                 partials=router_logits_partials,
                 num_shared=num_shared_append,
+                num_token_non_padded=(
+                    num_token_non_padded if padded_id is not None else None
+                ),
+                padded_id=0 if padded_id is None else padded_id,
             )
 
         from aiter import topk_gating
@@ -1880,6 +1894,42 @@ def is_expert_remapping_enabled() -> bool:
     )
 
 
+# A context variable, so the mark stays with the call that set it: another thread
+# or task routing a fused-MoE layer meanwhile does not see it.
+_megamoe_routing_active = contextvars.ContextVar(
+    "megamoe_routing_active", default=False
+)
+
+
+@contextlib.contextmanager
+def megamoe_routing():
+    """Marks the routing of a call that aiter MegaMoE dispatches. Under the megamoe
+    backend a layer can still fall back to the fused MoE (rows past the MTPR, layers
+    without MegaMoE weights), which must keep in-range ids with zeroed weights."""
+    token = _megamoe_routing_active.set(True)
+    try:
+        yield
+    finally:
+        _megamoe_routing_active.reset(token)
+
+
+def megamoe_topk_masks_padded_rows(topk_config: TopKConfig) -> bool:
+    """Whether select_experts gives the padded rows of an aiter MegaMoE layer the
+    out-of-range expert id its dispatch drops, weight and all. In-range ids and
+    zeroed weights are only needed by a remap table, the distribution recorder,
+    the fused shared experts, a call outside megamoe_routing() or
+    MegaMoEGfx1250, whose dispatch has no dropped id."""
+    return (
+        _is_hip
+        and not _is_gfx1250
+        and _megamoe_routing_active.get()
+        and topk_config.shared_experts.num_fused_shared_experts == 0
+        and get_moe_a2a_backend().is_megamoe()
+        and not is_expert_remapping_enabled()
+        and get_exec().moe.expert_distribution_recorder_mode is None
+    )
+
+
 def _fused_gate_masks_padded_rows(scoring_func: str) -> bool:
     # Sigmoid is excluded: a padding count bypasses moe_fused_gate's radix fast
     # path, and HIP fills padded ids with 0, not -1.
@@ -2012,11 +2062,41 @@ def _zero_topk_weights_padded_region(
     topk_weights[_padded_row_mask(topk_weights, num_token_non_padded), :] = 0.0
 
 
+def _sail_topk_ids_need_int64_masking(topk_ids: torch.Tensor) -> bool:
+    """Whether SAIL's DeepEP-family dispatch left int32 ids to widen and mask.
+
+    Only call this on SAIL: it imports the platform package.
+    """
+    from sglang.srt.hardware_backend.sail.moe.topk_ids import need_int64_masking
+
+    return need_int64_masking(topk_ids)
+
+
+def _mask_topk_ids_padded_region_to_int64(
+    topk_ids: torch.Tensor,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Return masked int64 IDs; int32 inputs on SAIL use the fused kernel."""
+    if num_token_non_padded is not None and _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.topk_ids import (
+            mask_padded_region_to_int64,
+        )
+
+        masked = mask_padded_region_to_int64(topk_ids, num_token_non_padded)
+        if masked is not None:
+            return masked
+    topk_ids = topk_ids.to(torch.int64)
+    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+    return topk_ids
+
+
 @_compile_unless_batch_invariant(dynamic=True, backend=get_compiler_backend())
 def _biased_grouped_topk_postprocess(
-    topk_ids, expert_location_dispatch_info, num_token_non_padded
+    topk_ids, expert_location_dispatch_info, num_token_non_padded, cast_to_int64=False
 ):
     topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
+    if cast_to_int64:
+        return _mask_topk_ids_padded_region_to_int64(topk_ids, num_token_non_padded)
     _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
     return topk_ids
 
@@ -2656,6 +2736,7 @@ def _post_process_topk_ids(
     _fold_pad_into_append = False
     recorder_was_fused = False
     _fold_pad_weights_into_append = False
+    _megamoe_pad_mask = False
     if _is_cuda:
         # LP path: solve LP outside torch.compile (the solver contains an
         # EP all-reduce that can't run inside compiled regions).
@@ -2700,6 +2781,7 @@ def _post_process_topk_ids(
             # ExpertDistributionRecorder tracks only EPLB physical routed experts.
             recorder_topk_ids = routed_cols
         else:
+            cast_to_int64 = _is_sail and _sail_topk_ids_need_int64_masking(topk_ids)
             fused_topk_ids = None
             recorder = get_global_expert_distribution_recorder()
             load_buffer = recorder.get_current_pass_count_buffer()
@@ -2712,8 +2794,26 @@ def _post_process_topk_ids(
                 )
             if fused_topk_ids is not None:
                 topk_ids = fused_topk_ids
-                _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
+                if cast_to_int64:
+                    topk_ids = _mask_topk_ids_padded_region_to_int64(
+                        topk_ids, num_token_non_padded
+                    )
+                else:
+                    _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
                 recorder_was_fused = True
+            elif cast_to_int64:
+                # Same padded-row rule as the shared branch below; SAIL also
+                # widens the ids to int64.
+                topk_ids = _biased_grouped_topk_postprocess(
+                    topk_ids,
+                    expert_location_dispatch_info,
+                    (
+                        None
+                        if padded_rows_masked and expert_location_dispatch_info is None
+                        else num_token_non_padded
+                    ),
+                    cast_to_int64=True,
+                )
             else:
                 # A remap table indexed by -1 aliases its last entry, so only the
                 # identity-remap branch may drop the padded-row mask.
@@ -2745,7 +2845,13 @@ def _post_process_topk_ids(
         _fold_pad_weights_into_append = (
             _fold_pad_into_append and not use_per_rank_shared_slots
         )
-        if not _fold_pad_into_append:
+        _megamoe_pad_mask = megamoe_topk_masks_padded_rows(topk_config)
+        if _megamoe_pad_mask:
+            if not padded_rows_masked:
+                _mask_topk_ids_padded_region(
+                    topk_ids, num_token_non_padded, fill_value=router_logits.shape[1]
+                )
+        elif not _fold_pad_into_append:
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded, fill_value=0)
         if (
             envs.SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY.get()
@@ -2909,7 +3015,12 @@ def _post_process_topk_ids(
                 _padded_row_mask(topk_ids, num_token_non_padded)[:, None], -1
             )
 
-    if _is_hip and not _skip_hip_pad_mask and not _fold_pad_weights_into_append:
+    if (
+        _is_hip
+        and not _skip_hip_pad_mask
+        and not _fold_pad_weights_into_append
+        and not _megamoe_pad_mask
+    ):
         # Shared-expert append/remap can introduce non-zero weights after the
         # initial HIP padding mask above. Ensure padded tokens leave this helper
         # with all expert weights zeroed.
@@ -3137,6 +3248,18 @@ def select_experts(
                 ):
                     # the ROCm decode gate writes the aiter shared columns itself
                     _packed_kwargs["num_shared_append"] = num_shared_topk_slots
+            if (
+                num_token_non_padded is not None
+                and not routing_overridden
+                and _use_aiter
+                and scoring_func == "sqrtsoftplus"
+                and rocm_router_gate_supports(
+                    num_experts=router_logits.shape[1], topk=top_k_for_gate
+                )
+                and router_logits.stride(1) == 1
+                and megamoe_topk_masks_padded_rows(topk_config)
+            ):
+                _packed_kwargs["padded_id"] = router_logits.shape[1]
             topk_weights, topk_ids = _biased_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
@@ -3151,7 +3274,10 @@ def select_experts(
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **_packed_kwargs,
             )
-            padded_rows_masked = _fused_gate_masks_padded_rows(scoring_func)
+            padded_rows_masked = (
+                _fused_gate_masks_padded_rows(scoring_func)
+                or "padded_id" in _packed_kwargs
+            )
         elif (
             topk_config.runner_backend is not None
             and topk_config.runner_backend.is_flashinfer_trtllm_routed()

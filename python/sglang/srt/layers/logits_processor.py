@@ -14,11 +14,12 @@
 """Logits processing."""
 
 import dataclasses
+import functools
 import logging
 import os
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -40,6 +41,7 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
 )
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
+from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
@@ -534,10 +536,17 @@ class LogitsMetadata:
         )
 
 
+@functools.cache
+def row_gather(group):
+    return make_vocab_gather(group, local_width=4, symm_rows=0)
+
+
 class LogitsProcessor(nn.Module):
     # Override point: a subclass serving input candidate selectors names its
     # InputLogprobProcessor subclass here.
     input_logprob_processor_cls = InputLogprobProcessor
+    # deferred_argmax via row_gather (Muse Spark, Hopper)
+    use_row_gather = False
 
     def __init__(
         self,
@@ -574,15 +583,23 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # Set before graph capture by a megakernel binding that computes the target-verify
+        # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
+        self.verify_lm_head = None
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
-        self._sharded_verify_eligible = (
-            _runtime_optimized_vocab_shards_enabled()
-            and self.do_tensor_parallel_all_gather
+        self._sharded_verify_layout_ok = (
+            self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
             and not return_full_logits
         )
+        self._sharded_verify_eligible = (
+            _runtime_optimized_vocab_shards_enabled() and self._sharded_verify_layout_ok
+        )
+        # Set by a consumer that picks the logits format per step itself: the graph
+        # runner asks it first (padded replays included); eager verifies stay full.
+        self.verify_shards_predicate: Optional[Callable[[ForwardBatch], bool]] = None
         # A speculative worker must explicitly opt in after establishing that
         # its verify consumer understands ``next_token_logits_vocab_shard``.
         # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
@@ -635,13 +652,21 @@ class LogitsProcessor(nn.Module):
             self.vocab_size, chunking_group=chunking_group
         )
 
-    def enable_sharded_verify(self, *, temperature_keys: bool = False) -> None:
+    def enable_sharded_verify(
+        self, *, temperature_keys: bool = False, require_runtime_env: bool = True
+    ) -> None:
         """Opt in a verify consumer that understands vocab-shard outputs.
 
         temperature_keys: the bound local key policy may serve temperature rows;
         the stock policy serves greedy rows only.
+        require_runtime_env: False for a consumer with its own switch, which then
+        needs only the LM head's layout.
         """
-        self.sharded_verify = self._sharded_verify_eligible
+        self.sharded_verify = (
+            self._sharded_verify_eligible
+            if require_runtime_env
+            else self._sharded_verify_layout_ok
+        )
         self._sharded_verify_temperature_keys = temperature_keys
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
@@ -651,6 +676,8 @@ class LogitsProcessor(nn.Module):
         batch sampling parameters that every rank receives identically.
         """
         if not (self.sharded_verify and forward_batch.forward_mode.is_target_verify()):
+            return False
+        if self.verify_shards_predicate is not None:
             return False
         info = forward_batch.sampling_info
         if info is None:
@@ -1243,10 +1270,18 @@ class LogitsProcessor(nn.Module):
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
             else None
         )
-        with get_forward().scoped(lora_batch_layout=lora_batch_layout):
-            logits = self._compute_lm_head(
-                hidden_states, lm_head, embedding_bias, out=logits_buffer
-            )
+        logits = None
+        if (
+            self.verify_lm_head is not None
+            and embedding_bias is None
+            and logits_metadata.forward_mode.is_target_verify()
+        ):
+            logits = self.verify_lm_head(hidden_states)
+        if logits is None:
+            with get_forward().scoped(lora_batch_layout=lora_batch_layout):
+                logits = self._compute_lm_head(
+                    hidden_states, lm_head, embedding_bias, out=logits_buffer
+                )
         _trace_e2e_logits("lm_head_returned", logits_shape=tuple(logits.shape))
         if envs.SGLANG_TRACE_LOGITS_E2E_SYNC.get():
             _trace_e2e_logits("post_lm_head_sync_enter")
@@ -1387,10 +1422,19 @@ class LogitsProcessor(nn.Module):
         group = get_parallel().tp_group
         num_tokens = logits.shape[0]
         local = self.deferred_local_argmax(logits)
-        gathered = torch.empty(
-            (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
-        )
-        group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        if self.use_row_gather and num_tokens % 2 == 0 and local.is_contiguous():
+            gathered = (
+                row_gather(group)
+                .gather_stacked(local.view(-1, 4))
+                .view(group.world_size, num_tokens, 2)
+            )
+        else:
+            gathered = torch.empty(
+                (group.world_size, num_tokens, 2),
+                dtype=local.dtype,
+                device=local.device,
+            )
+            group.all_gather_into_tensor(gathered.view(-1, 2), local)
         if is_hip():
             return merge_row_argmax_shards(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)

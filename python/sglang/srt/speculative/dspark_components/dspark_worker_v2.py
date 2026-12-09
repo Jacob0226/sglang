@@ -548,6 +548,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.capture_tail_hooks.append(
                 self._verify_epilogue.capture_hook
             )
+            if self._verify_epilogue.wants_vocab_shards():
+                self._enable_verify_vocab_shards(self._verify_epilogue)
             if (
                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
                 and static_epilogue_supported
@@ -725,6 +727,39 @@ class DSparkWorkerV2(BaseSpecWorker):
             "update_mamba_state_after_mtp_verify",
         )
 
+    def _enable_verify_vocab_shards(self, epilogue) -> None:
+        """The target captures both logits formats; a step verifies on vocab shards
+        when the epilogue serves it (``shard_step``), on full logits otherwise."""
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+
+        processors = [
+            m
+            for m in self.model_runner.model.modules()
+            if isinstance(m, LogitsProcessor)
+        ]
+        if len(processors) != 1:
+            logger.warning(
+                "DSpark verify on vocab shards needs one target logits processor, "
+                "found %d; verifying on full logits.",
+                len(processors),
+            )
+            return
+        processor = processors[0]
+        processor.enable_sharded_verify(
+            temperature_keys=True, require_runtime_env=False
+        )
+        if not processor.sharded_verify:
+            logger.warning(
+                "DSpark verify on vocab shards: the LM head layout does not allow "
+                "shards; verifying on full logits."
+            )
+            return
+        processor.verify_shards_predicate = lambda forward_batch: epilogue.shard_step
+        logger.info(
+            "DSpark verify on vocab shards for served static steps (softcap %s)",
+            processor.final_logit_softcapping,
+        )
+
     def init_cuda_graphs(self):
         if not self._hosts_draft:
             return
@@ -823,7 +858,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
         *,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> GenerationBatchResult:
@@ -846,22 +880,20 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
                 if plan.heterogeneous:
                     return self._forward_dp_spec_prefill_coordination(
-                        batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+                        batch, plan, on_publish, pp_proxy_tensors
                     )
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
-        return self._forward_decode(batch, on_publish, grammar_barrier)
+        return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
-        self, batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+        self, batch, plan, on_publish, pp_proxy_tensors
     ):
         """Pair local prefill with peer verification after the shared draft pass."""
         if not batch.forward_mode.is_extend():
-            return self._forward_decode(
-                batch, on_publish, grammar_barrier, coordination_plan=plan
-            )
+            return self._forward_decode(batch, on_publish, coordination_plan=plan)
 
         rank = get_parallel().attn_dp_rank
         target_local_only = len(batch.global_num_tokens) == 1
@@ -1039,7 +1071,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish,
-        grammar_barrier=None,
         coordination_plan=None,
     ) -> GenerationBatchResult:
         if batch.spec_info is None:
@@ -1200,13 +1231,30 @@ class DSparkWorkerV2(BaseSpecWorker):
             HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
+        epilogue = self._verify_executor.verify_epilogue
+        # An epilogue whose static graph also runs the sampled accept (and its
+        # simulated bonus) serves this all-sampled step in the graph.
+        sampled_fold = (
+            epilogue is not None
+            and proposal.folded
+            and not run_compact
+            and self._verify_planner.mode_value == "static"
+            and sampling_info is not None
+            and not batch.has_grammar
+            and not batch.return_logprob
+            and epilogue.serves_sampled_fold(
+                sampling_info=sampling_info,
+                draft_block=draft_block,
+                block_verification=get_spec().speculative_use_block_verification,
+            )
+        )
         fold_eligible = (
-            self._verify_executor.verify_epilogue is not None
+            epilogue is not None
             and proposal.folded
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.
-            and sampling_info.facts.all_greedy
+            and (sampling_info.facts.all_greedy or sampled_fold)
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
             and not facts.edits_logits
@@ -1214,9 +1262,26 @@ class DSparkWorkerV2(BaseSpecWorker):
             # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
                 simulate_bonus_sampling_info is None
-                or self._verify_executor.verify_epilogue.simulate_fold
+                or epilogue.simulate_fold
+                or sampled_fold
             )
         )
+        if epilogue is not None:
+            # rank-uniform: sampling params, the plan and the epilogue's capture only
+            epilogue.shard_step = bool(
+                fold_eligible
+                and not run_compact
+                and epilogue.shard_static_captured
+                and not self._observers.reads_folded_target_logits()
+                and epilogue.serves_shards()
+            )
+        if fold_eligible:
+            epilogue.begin_fold(
+                bs,
+                sampled=sampled_fold,
+                draft_block=draft_block,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
         if not self._sim_draw_ahead:
             self._verify_executor.begin_simulated_step()
             if fold_eligible and self._verify_executor.verify_epilogue.simulate_fold:
@@ -1264,7 +1329,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
-            logits_output, host_tree=host_tree, barrier=grammar_barrier
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
         )
         # Without a stage, adjust returns the batch's info, which would replace
         # a simulated greedy accept's stand-in.
