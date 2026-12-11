@@ -278,10 +278,15 @@ class RadixKey:
                 plain = tuple(
                     (t[j], t[j + 1]) for j in range(offset, offset + page_size)
                 )
+        elif page_size == 1:
+            plain = t[offset]
         else:
-            plain = (
-                t[offset] if page_size == 1 else tuple(t[offset : offset + page_size])
-            )
+            # bytes hash once and compare with memcmp; a 256-int tuple rehashes on every lookup.
+            # One typecode, so equal tokens always give equal keys.
+            page = t[offset : offset + page_size]
+            if type(page) is not array or page.typecode != "q":
+                page = array("q", page)
+            plain = page.tobytes()
         if self.cache_salt is not None:
             return ((self.extra_key, self.cache_salt), plain)
         return plain if self.extra_key is None else (self.extra_key, plain)

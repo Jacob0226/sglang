@@ -22,12 +22,14 @@ _BLOCK = 1024
 # block width when the kernel computes the step bias (fold): the fold weight dominates
 _FOLD_BLOCK = 128
 _FOLD_BLOCK_R = 64
-_FOLD_MAX_ROWS = 16
-_FOLD_TILE_M = triton.next_power_of_2(_FOLD_MAX_ROWS)
+_FOLD_MAX_ROWS = 32 if _is_hip else 16
+_FOLD_TILE_M = 16
 _FOLD_L2_SHARE = 0.8
+_FOLD2D_BLOCK = 128
+_FOLD2D_WARPS = 4
 # Measured on SM120: RTX 5090 (96 MiB L2) <= 0.94x baseline through 13 rows;
 # L2-resident heads stay off (PRO 6000 128 MiB: addmm beats fold at >= 2 rows).
-FOLD_STREAMED_MAX_ROWS = 13
+FOLD_STREAMED_MAX_ROWS = 32 if _is_hip else 13
 assert FOLD_STREAMED_MAX_ROWS <= _FOLD_MAX_ROWS
 _NO_INDEX = tl.constexpr(2147483647)
 # 2**-32: maps a 32-bit Philox word to a uniform in (0, 1].
@@ -284,6 +286,98 @@ def _markov_fold_partial_kernel(
         )
 
 
+@triton.jit
+def _markov_fold2d_partial_kernel(
+    Latent,
+    W,
+    FoldBias,
+    X,
+    T,
+    OFFSET,
+    L,
+    P,
+    LS,
+    XS,
+    OS,
+    ROWS,
+    WIDTH,
+    PARTS,
+    KEY,
+    STEP,
+    softcap,
+    vocab_limit,
+    RANK: tl.constexpr,
+    ROW_TILE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    ROUND: tl.constexpr,
+    STORE: tl.constexpr,
+    SAMPLE: tl.constexpr,
+    PHILOX_ROUNDS: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    LIMIT: tl.constexpr,
+):
+    # _markov_fold_partial_kernel with every row of the tile selected at once:
+    # same candidates, without the per-row loop that serializes on ROCm.
+    part = tl.program_id(0)
+    i = part * BLOCK + tl.arange(0, BLOCK)
+    valid = i < WIDTH
+    rows = tl.arange(0, ROW_TILE)
+    row_ok = rows < ROWS
+    acc = tl.zeros((ROW_TILE, BLOCK), tl.float32)
+    for r0 in tl.static_range(0, RANK, BLOCK_R):
+        r = r0 + tl.arange(0, BLOCK_R)
+        latent = tl.load(
+            Latent + rows[:, None].to(tl.int64) * LS + r[None, :],
+            row_ok[:, None],
+            other=0,
+        )
+        w = tl.load(
+            W + i[None, :].to(tl.int64) * RANK + r[:, None], valid[None, :], other=0
+        )
+        acc = tl.dot(latent, w, acc)
+    bias = acc + tl.load(FoldBias + i, valid, other=0).to(tl.float32)[None, :]
+    bias = bias.to(tl.bfloat16).to(tl.float32)
+    mask = row_ok[:, None] & valid[None, :]
+    rows_i64 = rows.to(tl.int64)
+    value = tl.load(X + rows_i64[:, None] * XS + i[None, :], mask, 0).to(tl.float32)
+    value = _round_to_step_dtype(value + bias, ROUND)
+    if SOFTCAP:
+        value = _round_to_step_dtype(libdevice.tanh(value / softcap) * softcap, ROUND)
+    if LIMIT:
+        value = tl.where(i[None, :] < vocab_limit, value, -float("inf"))
+    if STORE:
+        tl.store(L + rows_i64[:, None] * OS + i[None, :], value.to(L.dtype.element_ty), mask)
+    key = value
+    if SAMPLE:
+        temperature = tl.load(T + rows, row_ok, 0.0)
+        quad = (part * BLOCK) // 4 + tl.arange(0, BLOCK // 4)
+        zeros = tl.zeros([ROW_TILE, BLOCK // 4], tl.int64)
+        w0, w1, w2, w3 = tl.philox(
+            KEY,
+            (zeros + quad[None, :]).to(tl.uint32),
+            (zeros + rows[:, None]).to(tl.uint32),
+            (zeros + STEP).to(tl.uint32),
+            ((zeros + tl.load(OFFSET)) & 0xFFFFFFFF).to(tl.uint32),
+            PHILOX_ROUNDS,
+        )
+        bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
+        uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+        exp_noise = -libdevice.log1p(-uniform)
+        sampled = temperature != 0.0
+        safe_t = tl.where(sampled, temperature, 1.0)
+        key = tl.where(sampled[:, None], value / safe_t[:, None] - tl.log(exp_noise), value)
+    nan = mask & (key != key)
+    has_nan = tl.sum(nan.to(tl.int32), 1) > 0
+    maximum = tl.max(tl.where(mask & ~nan, key, -float("inf")), 1)
+    wins = tl.where(has_nan[:, None], nan, mask & (key == maximum[:, None]))
+    idx = tl.min(tl.where(wins, i[None, :], _NO_INDEX), 1)
+    maximum = tl.where(has_nan, float("nan"), maximum)
+    out = P + (rows * PARTS + part) * 2
+    tl.store(out, maximum, row_ok)
+    tl.store(out + 1, idx.to(tl.float32, bitcast=True), row_ok)
+
+
 def _mul32(a: torch.Tensor, b: int) -> tuple[torch.Tensor, torch.Tensor]:
     # (high, low) 32-bit words of a * b; b splits in halves so int64 never overflows.
     product_lo = a * (b & 0xFFFF)
@@ -391,15 +485,15 @@ def use_fold(
     bias: torch.Tensor,
     logits_out: Optional[torch.Tensor] = None,
 ) -> bool:
-    if _is_hip or _is_npu or base_logits.ndim != 2:
+    if _is_npu or base_logits.ndim != 2:
         return False
     rows, width = base_logits.shape
     if rows <= 0 or rows > FOLD_STREAMED_MAX_ROWS or width <= 0:
         return False
     if not base_logits.is_cuda:
         return False
-    arch = current_arch()
-    if not arch.is_sm(12, 0):
+    arch = None if _is_hip else current_arch()
+    if not _is_hip and not arch.is_sm(12, 0):
         return False
     if weight.ndim != 2 or bias.ndim != 1:
         return False
@@ -430,6 +524,8 @@ def use_fold(
         or (rows > 1 and logits_out.stride(0) < width)
     ):
         return False
+    if _is_hip:
+        return True
     head_bytes = width * rank * weight.element_size()
     return head_bytes > _FOLD_L2_SHARE * arch.l2_cache_bytes
 
@@ -451,6 +547,45 @@ def _launch_fold_partial(
 ):
     rows, width = base_logits.shape
     rank = fold.weight.shape[1]
+    row_tile = max(_FOLD_TILE_M, triton.next_power_of_2(rows))
+    if _is_hip:
+        block = _FOLD2D_BLOCK
+        parts = triton.cdiv(width, block)
+        partial = torch.empty(
+            (rows, parts, 2), device=base_logits.device, dtype=torch.float32
+        )
+        _markov_fold2d_partial_kernel[(parts,)](
+            fold.latent,
+            fold.weight,
+            fold.bias,
+            base_logits,
+            temperatures,
+            offset,
+            base_logits if store is None else store,
+            partial,
+            fold.latent.stride(0),
+            base_logits.stride(0),
+            0 if store is None else store.stride(0),
+            rows,
+            width,
+            parts,
+            key,
+            step,
+            float(softcap or 0.0),
+            int(vocab_limit or 0),
+            rank,
+            row_tile,
+            block,
+            _FOLD_BLOCK_R,
+            _ROUND_CODE[step_dtype],
+            store is not None,
+            has_sampled_rows is not False,
+            _PHILOX_ROUNDS,
+            softcap is not None,
+            vocab_limit is not None,
+            num_warps=_FOLD2D_WARPS,
+        )
+        return partial.view(rows, parts * 2)
     parts = triton.cdiv(width, _FOLD_BLOCK)
     partial = torch.empty(
         (rows, parts, 2), device=base_logits.device, dtype=torch.float32
@@ -483,7 +618,7 @@ def _launch_fold_partial(
         float(softcap or 0.0),
         int(vocab_limit or 0),
         rank,
-        _FOLD_TILE_M,
+        row_tile,
         _FOLD_BLOCK,
         _FOLD_BLOCK_R,
         _ROUND_CODE[step_dtype],
@@ -518,8 +653,8 @@ def markov_fold_step(
     _FOLD_BLOCK_R; keep_in_l2 requests evict_last for the L2-budgeted prefix of
     weight blocks for a later step.
     """
-    assert base_logits.is_cuda and not _is_hip and not _is_npu
-    assert current_arch().is_sm(12)
+    assert base_logits.is_cuda and not _is_npu
+    assert _is_hip or current_arch().is_sm(12)
     assert base_logits.ndim == 2 and fold.weight.ndim == 2 and fold.bias.ndim == 1
     device = base_logits.device
     assert (

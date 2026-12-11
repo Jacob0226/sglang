@@ -43,6 +43,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models import deepseek_v4 as dsv4
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common.utils import _is_cuda
@@ -81,6 +82,16 @@ logger = logging.getLogger(__name__)
 _PAD_NUM_HEADS = 64
 
 _is_npu = is_npu()
+_DRAFT_WO_A_FP8 = envs.SGLANG_HIP_DSV41_DRAFT_WO_A_FP8.get()
+
+
+def _draft_wo_a_fp8(quant_config: Optional[QuantizationConfig]) -> bool:
+    return (
+        _DRAFT_WO_A_FP8
+        and dsv4._wo_a_fp8_mxscale_fused_invrope is not None
+        and dsv4._wo_a_weight_scale_to_e8m0 is not None
+        and dsv4.wo_a_fp8_gemm_enabled(quant_config)
+    )
 _is_gfx1250_supported = is_gfx1250_supported()
 
 if _is_npu:
@@ -112,6 +123,9 @@ class DSparkAttention(MqaAttentionBase):
         prefix: str = "",
         alt_streams: Optional[List[torch.cuda.Stream]] = None,
     ) -> None:
+        wo_a_fp8 = _draft_wo_a_fp8(quant_config)
+        if _DRAFT_WO_A_FP8:
+            logger.info("DSpark draft layer %d: fp8 wo_a %s", layer_id, wo_a_fp8)
         super().__init__(
             config,
             layer_id,
@@ -119,8 +133,8 @@ class DSparkAttention(MqaAttentionBase):
             prefix,
             compress_ratio=0,
             fuse_wqa_wkv=False,
-            wo_a_fp8=False,
-            wo_a_keeps_quant_config=False,
+            wo_a_fp8=wo_a_fp8,
+            wo_a_keeps_quant_config=None if wo_a_fp8 else False,
             wo_b_reduce_results=True,
             rope_original_seq_len=0,
         )
@@ -336,6 +350,26 @@ class DSparkAttention(MqaAttentionBase):
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
 
+        if self.wo_a_fp8:
+            G = self.n_local_groups
+            cos_c, sin_c = dsv4._freqs_cis_to_cos_sin(self.freqs_cis, o.dtype, o.device)
+            o = dsv4._wo_a_fp8_mxscale_fused_invrope(
+                o,
+                positions,
+                cos_c,
+                sin_c,
+                G,
+                self.wo_a.weight.view(G, self.o_lora_rank, -1),
+                self.wo_a.weight_scale_inv.data,
+            )
+            value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+            out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
+            return (
+                mhc.AttnOutput(out)
+                if _is_cuda and defer_all_reduce and self.attn_tp_size > 1
+                else out
+            )
+
         if not _is_npu:
             fused_rope_inplace(
                 o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
@@ -428,6 +462,35 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         )
         self._tp_shard: Optional[MarkovW2ShardGeometry] = None
         self._shard_group = None
+        # On ROCm the folded step only beats addmm + step kernel without sampling.
+        self._hip_fold = (
+            envs.SGLANG_HIP_DSV41_MARKOV_FOLD.get()
+            and envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
+            and self._opt_markov_w2_bf16
+        )
+        if self._hip_fold:
+            logger.info("DSpark markov head: folded greedy step on ROCm")
+            self.register_buffer(
+                "_fold_zero_bias",
+                torch.zeros(self.vocab_size, dtype=torch.bfloat16),
+                persistent=False,
+            )
+
+    def fold_gemv(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if not self._hip_fold or self.vocab_shard is not None:
+            return None
+        return self.markov_w2.weight, self._fold_zero_bias
+
+    def step_latent(
+        self,
+        prev_tokens: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        del hidden_states
+        latent = self.get_prev_embeddings(prev_tokens)
+        return latent.to(self.markov_w2.weight.dtype), state
 
     def configure_tp_shard(self, *, lm_head: nn.Module) -> None:
         if not self._opt_markov_w2_tp_shard:
@@ -1032,7 +1095,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
-        weights = _dequant_fp8_wo_a_streaming(weights)
+        if not any(stage.self_attn.wo_a_fp8 for stage in self.stages):
+            weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
@@ -1124,6 +1188,17 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
+            attn = stage.self_attn
+            if attn.wo_a_fp8:
+                assert not getattr(attn.wo_a, "aiter_bpreshuffled", False)
+                G, R = attn.n_local_groups, attn.o_lora_rank
+                D = attn.wo_a.weight.shape[1]
+                weight, scale = dsv4._wo_a_weight_scale_to_e8m0(
+                    attn.wo_a.weight.data, attn.wo_a.weight_scale_inv.data, G, R
+                )
+                attn.wo_a.weight.data = weight.view(G * R, D)
+                attn.wo_a.weight_scale_inv.data = scale
+                attn.wo_a.weight_scale_inv.format_ue8m0 = True
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set

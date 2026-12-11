@@ -1210,6 +1210,14 @@ class Envs:
     SGLANG_HIP_DSV41_MEGA_MHC_HIP = EnvBool(False)
     # decode / verify attention also does the inverse RoPE and block32 wo_a mxfp8 quant
     SGLANG_HIP_DSV41_FUSED_ATTN_WO_A = EnvBool(False)
+    # gfx950 V4.1 DSpark draft: keep the checkpoint's fp8 wo_a and run the target's
+    # inverse-RoPE + mxfp8 quant + mxscale BMM instead of dequantizing it to bf16.
+    SGLANG_HIP_DSV41_DRAFT_WO_A_FP8 = EnvBool(False)
+    SGLANG_HIP_DSV41_MARKOV_FOLD = EnvBool(False)
+    # gfx950 V4.1 decode / verify: the block32 wo_a BMM writes wo_b's mxfp8 operand from its epilogue
+    SGLANG_HIP_DSV41_WO_A_FUSED_QUANT = EnvBool(False)
+    # SGLANG_HIP_DSV41_FUSED_ATTN_WO_A on plain prefill too, as ATOM's prefill attention
+    SGLANG_HIP_DSV41_FUSED_ATTN_WO_A_PREFILL = EnvBool(False)
     # decode / verify attention builds a ratio's top-k CSR once per index source, not per layer
     SGLANG_HIP_DSV41_TOPK_CSR_CACHE = EnvBool(False)
     # Under static EPLB (no rebalance, no recorder) the ROCm decode router gate maps

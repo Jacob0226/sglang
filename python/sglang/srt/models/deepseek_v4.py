@@ -457,6 +457,8 @@ _hip = None
 # gfx950 V4.1 decode / verify: the attention kernel also does the inverse RoPE and the
 # block32 wo_a mxfp8 quant (aiter fused_norm_rope_attn_rope_cast).
 _FUSED_ATTN_WO_A = False
+_WO_A_FUSED_QUANT = False
+_FUSED_ATTN_WO_A_PREFILL = False
 if _is_hip:
     from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip as _hip
     from sglang.srt.models.deepseek_common.amd.deepseek_v4_wo_a_fp8 import (
@@ -467,11 +469,17 @@ if _is_hip:
         apply_wo_a_fp8_mxscale_prequant,
         is_wo_a_fp8_fused_invrope_supported,
         is_wo_a_fp8_mxscale_supported,
+        wo_a_bmm_fused_quant,
         wo_a_fp8_block,
+        wo_a_fused_quant_supported,
         wo_a_weight_scale_to_e8m0,
     )
 
     _FUSED_ATTN_WO_A = envs.SGLANG_HIP_DSV41_FUSED_ATTN_WO_A.get()
+    _WO_A_FUSED_QUANT = _FUSED_ATTN_WO_A and envs.SGLANG_HIP_DSV41_WO_A_FUSED_QUANT.get()
+    _FUSED_ATTN_WO_A_PREFILL = (
+        _FUSED_ATTN_WO_A and envs.SGLANG_HIP_DSV41_FUSED_ATTN_WO_A_PREFILL.get()
+    )
 
     if is_wo_a_fp8_mxscale_supported():
         _wo_a_fp8_mxscale = apply_wo_a_fp8_mxscale
@@ -3041,7 +3049,15 @@ class MQALayer(MqaAttentionBase):
             and q_padded is None
             and self.wo_a_fp8
             and _wo_a_fp8_mxscale_fused_invrope is not None
-            and (mode.is_decode() or mode.is_target_verify())
+            and (
+                mode.is_decode()
+                or mode.is_target_verify()
+                or (
+                    _FUSED_ATTN_WO_A_PREFILL
+                    and mode.is_extend_without_speculative()
+                    and not mode.is_mixed()
+                )
+            )
             and not is_in_breakable_cuda_graph()
         ):
             return None
@@ -3057,10 +3073,45 @@ class MQALayer(MqaAttentionBase):
         )
         return cos_c, sin_c, positions
 
+    def _wo_a_emits_wo_b_mxfp8(self) -> bool:
+        if not _WO_A_FUSED_QUANT:
+            return False
+        if not hasattr(self, "_wo_a_fused_quant_ok"):
+            from sglang.srt.models.deepseek_common.amd import (
+                deepseek_v4_gfx95_dense as gfx95_dense,
+            )
+
+            G = self.n_local_groups
+            self._wo_a_fused_quant_ok = gfx95_dense._mxfp8_consumer(
+                self.wo_b
+            ) and wo_a_fused_quant_supported(
+                self.wo_a.weight.view(G, self.o_lora_rank, -1),
+                self.wo_a.weight_scale_inv.data,
+            )
+            if self.layer_id == 0:
+                logger.info(
+                    "DSV4.1 wo_a fused mxfp8 quant for wo_b: %s",
+                    self._wo_a_fused_quant_ok,
+                )
+        return self._wo_a_fused_quant_ok
+
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
         if isinstance(o, tuple) and wo_a_quant_freqs is None:
             # the attention already returned the inverse-RoPE'd block32 mxfp8 operands
             G = self.n_local_groups
+            if self._wo_a_emits_wo_b_mxfp8():
+                from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+                    Mxfp8Activation,
+                )
+
+                return Mxfp8Activation(
+                    *wo_a_bmm_fused_quant(
+                        o[0],
+                        self.wo_a.weight.view(G, self.o_lora_rank, -1),
+                        o[1],
+                        self.wo_a.weight_scale_inv.data,
+                    )
+                )
             return _wo_a_bmm(
                 o[0],
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
