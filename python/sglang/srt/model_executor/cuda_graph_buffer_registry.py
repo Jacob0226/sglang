@@ -44,6 +44,8 @@ if TYPE_CHECKING:
 
 
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
+# Largest slot that gets a pad-valued twin for the copy-based padding reset.
+_PAD_SOURCE_MAX_NUMEL = 1 << 20
 
 
 def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
@@ -230,6 +232,11 @@ class GraphSlot:
     _last_head: Optional[Tuple[torch.Tensor, int, torch.Tensor]] = field(
         default=None, init=False, repr=False, compare=False
     )
+    # (buffer, its pad-valued twin): the source of the padded tail when the reset
+    # joins fill_from's grouped copy instead of a fill launch of its own.
+    _pad_source: Optional[Tuple[torch.Tensor, torch.Tensor]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.axis not in ("bs", "tokens", "none"):
@@ -317,6 +324,37 @@ class GraphSlot:
             tail.fill_(self.pad_value)
         elif self.padding_policy == PaddingPolicy.ZERO:
             tail.zero_()
+
+    def padding_copy(
+        self, raw_n: int, padded_n: int
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """``reset_padding`` as a (tail, source) copy pair, or None where this slot
+        resets its tail itself (no pad source made at registration)."""
+        pad = self._pad_source
+        if pad is None or pad[0] is not self.buffer:
+            return None
+        return self.buffer[raw_n:padded_n], pad[1][raw_n:padded_n]
+
+    def make_pad_source(self) -> None:
+        """Allocate the pad-valued twin ``padding_copy`` reads. Called at
+        registration, outside any graph capture, for small device buffers of a
+        plain layout."""
+        if not (
+            self.padding_policy in (PaddingPolicy.FILL_SENTINEL, PaddingPolicy.ZERO)
+            and self.slice_fn is None
+            and self.source_fn is None
+            and self.axis != "none"
+            and self.buffer is not None
+            and self.buffer.is_cuda
+            and self.buffer.numel() <= _PAD_SOURCE_MAX_NUMEL
+            and (self.padding_policy == PaddingPolicy.ZERO or self.pad_value is not None)
+        ):
+            return
+        if self.padding_policy == PaddingPolicy.FILL_SENTINEL:
+            source = torch.full_like(self.buffer, self.pad_value)
+        else:
+            source = torch.zeros_like(self.buffer)
+        self._pad_source = (self.buffer, source)
 
 
 class CudaGraphBufferRegistry:
@@ -407,6 +445,8 @@ class CudaGraphBufferRegistry:
                     f"expected {slot.dtype}."
                 )
             slot.buffer = bind
+            if envs.SGLANG_OPT_CUDA_GRAPH_PAD_RESET_COPY.get():
+                slot.make_pad_source()
             self._slots[slot.name] = slot
             return slot
         buffer = torch.zeros(shape, dtype=slot.dtype, device=device)
@@ -422,6 +462,8 @@ class CudaGraphBufferRegistry:
         ):
             buffer.fill_(slot.pad_value)
         slot.buffer = buffer
+        if envs.SGLANG_OPT_CUDA_GRAPH_PAD_RESET_COPY.get():
+            slot.make_pad_source()
         self._slots[slot.name] = slot
         return slot
 
@@ -472,8 +514,12 @@ class CudaGraphBufferRegistry:
             pp_proxy_tensors=pp_proxy_tensors,
         )
 
+        gpu_dsts: List[torch.Tensor] = []
+        gpu_srcs: List[torch.Tensor] = []
         # Phase 1: reset padded regions where it matters (none when neither
-        # axis is padded: reset_padding is then a no-op for every slot).
+        # axis is padded: reset_padding is then a no-op for every slot). Slots
+        # with a pad source copy their tail in phase 2's grouped launch; the
+        # tail and the copied head never overlap.
         if (
             not envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
             or raw_bs < padded_bs
@@ -484,11 +530,16 @@ class CudaGraphBufferRegistry:
                     continue
                 raw_n = slot._raw_n(raw_bs, raw_num_tokens)
                 padded_n = slot._padded_n(padded_bs, padded_num_tokens)
-                slot.reset_padding(raw_n, padded_n)
+                if raw_n >= padded_n:
+                    continue
+                pair = slot.padding_copy(raw_n, padded_n)
+                if pair is None:
+                    slot.reset_padding(raw_n, padded_n)
+                else:
+                    gpu_dsts.append(pair[0])
+                    gpu_srcs.append(pair[1])
 
         # Phase 2: collect (dst, src) pairs and dispatch a grouped copy.
-        gpu_dsts: List[torch.Tensor] = []
-        gpu_srcs: List[torch.Tensor] = []
         cpu_dsts: List[torch.Tensor] = []
         cpu_srcs: List[torch.Tensor] = []
         for slot in self._slots.values():

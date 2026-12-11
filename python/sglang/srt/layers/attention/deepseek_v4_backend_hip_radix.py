@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.dsv4.attn_glue_hip import (
+    expand_block_rows,
     expand_index_page_table,
     low_ratio_compression_metadata,
     mask_indices_by_length,
@@ -140,6 +141,7 @@ logger = logging.getLogger(__name__)
 _FUSED_ATTN_WO_A_LOGGED = False
 
 _DSPARK_DRAFT_RAW_METADATA = envs.SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA.get()
+_DSPARK_DRAFT_FUSED_META = envs.SGLANG_HIP_DSPARK_DRAFT_FUSED_META.get()
 
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
@@ -1500,25 +1502,36 @@ class DeepseekV4HipRadixBackend(
         assert out_cache_loc.shape[0] >= num_tokens, (
             f"{out_cache_loc.shape=} holds fewer than {num_tokens=} block slots"
         )
-        seq_lens_casual, req_pool_indices_repeated = (
-            self.expand_extend_with_same_length(
-                bs=batch_size,
-                qo_len=block_size,
-                seq_lens=seq_lens + block_size,
-                req_pool_indices=req_pool_indices,
+        positions_casual = None
+        if _DSPARK_DRAFT_FUSED_META:
+            # SWA-only (need_compress=False, no indexer): nothing reads the page
+            # table, so it is the one-page placeholder draft extend builds too.
+            seq_lens_casual, positions_casual, req_pool_indices_repeated = (
+                expand_block_rows(seq_lens, req_pool_indices, block_size)
             )
-        )
+            max_seq_len = self.page_size
+        else:
+            seq_lens_casual, req_pool_indices_repeated = (
+                self.expand_extend_with_same_length(
+                    bs=batch_size,
+                    qo_len=block_size,
+                    seq_lens=seq_lens + block_size,
+                    req_pool_indices=req_pool_indices,
+                )
+            )
+            # The block may cross into the next page beyond the prefix.
+            max_seq_len = max_seq_len + block_size
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
             seq_lens_casual=seq_lens_casual,
-            # The block may cross into the next page beyond the prefix.
-            max_seq_len=max_seq_len + block_size,
+            max_seq_len=max_seq_len,
             out_loc=out_cache_loc,
             need_compress=False,
             is_prefill=True,
             dspark_block_size=block_size,
             num_groups=batch_size,
+            positions_casual=positions_casual,
         )
         return DSV4Metadata(
             core_attn_metadata,
@@ -3672,12 +3685,16 @@ class DeepseekV4HipRadixBackend(
         swa_replay_start: Optional[torch.Tensor] = None,
         num_groups: Optional[int] = None,
         direct_window: bool = False,
+        positions_casual: Optional[torch.Tensor] = None,
     ) -> DSV4AttnMetadata:
         """swa_replay_start floors every row's window at that absolute position.
         direct_window: the rows are each request's newest positions (decode,
-        target-verify), so a request window addresses its ring in place."""
+        target-verify), so a request window addresses its ring in place.
+        positions_casual: int32 seq_lens_casual - 1, when the caller has it."""
         seq_lens_casual = seq_lens_casual.to(torch.int32)
-        raw_positions = seq_lens_casual - 1
+        raw_positions = (
+            seq_lens_casual - 1 if positions_casual is None else positions_casual
+        )
 
         request_layout = None
         swa_out_cache_loc = None

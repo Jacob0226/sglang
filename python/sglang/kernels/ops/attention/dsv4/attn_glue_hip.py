@@ -401,6 +401,49 @@ def page_table_from_req_to_token(
 
 
 @triton.jit
+def _expand_block_rows_kernel(
+    seq_lens_ptr,
+    req_ptr,
+    seq_lens_out_ptr,
+    pos_out_ptr,
+    req_out_ptr,
+    n,
+    QO: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n
+    r = i // QO
+    sl = tl.load(seq_lens_ptr + r, mask=mask, other=0).to(tl.int32) + (i % QO)
+    tl.store(seq_lens_out_ptr + i, sl + 1, mask=mask)
+    tl.store(pos_out_ptr + i, sl, mask=mask)
+    tl.store(req_out_ptr + i, tl.load(req_ptr + r, mask=mask, other=0), mask=mask)
+
+
+def expand_block_rows(
+    seq_lens: torch.Tensor, req_pool_indices: torch.Tensor, qo_len: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rows ``i * qo_len + j`` of a block of ``qo_len`` queries appended to each committed
+    prefix, in one launch: (seq_lens + 1 + j as int32, seq_lens + j as int32,
+    req_pool_indices repeated). The block's causal lengths, positions and request slots."""
+    assert seq_lens.dim() == req_pool_indices.dim() == 1
+    assert seq_lens.shape == req_pool_indices.shape
+    assert seq_lens.stride(0) == 1 and req_pool_indices.stride(0) == 1
+    n = seq_lens.shape[0] * qo_len
+    device = seq_lens.device
+    lens = torch.empty(n, dtype=torch.int32, device=device)
+    pos = torch.empty(n, dtype=torch.int32, device=device)
+    req = torch.empty(n, dtype=req_pool_indices.dtype, device=device)
+    if n:
+        block = min(1024, triton.next_power_of_2(n))
+        _expand_block_rows_kernel[(triton.cdiv(n, block),)](
+            seq_lens, req_pool_indices, lens, pos, req, n,
+            QO=qo_len, BLOCK=block, num_warps=4,
+        )
+    return lens, pos, req
+
+
+@triton.jit
 def _widen_pair_kernel(a_ptr, b_ptr, oa_ptr, ob_ptr, n, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = i < n

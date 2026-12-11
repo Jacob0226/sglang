@@ -2165,6 +2165,9 @@ class Envs:
     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Reset padded graph-input tails by copying from pad-valued twins inside the
+    # grouped input copy instead of one fill launch per slot.
+    SGLANG_OPT_CUDA_GRAPH_PAD_RESET_COPY = EnvBool(False)
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
@@ -2375,6 +2378,9 @@ class Envs:
     # DSpark draft block on the HIP radix backend: build the attention metadata inside the
     # draft CUDA graph from the raw inputs instead of eagerly before every replay.
     SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA = EnvBool(_default_hip)
+    # DSpark draft block metadata on the HIP radix backend: expand the block's rows in one
+    # launch and build only a one-page placeholder page table (the SWA-only draft reads none).
+    SGLANG_HIP_DSPARK_DRAFT_FUSED_META = EnvBool(False)
     # gfx950 aiter MXFP8 dense route: keep the weight (16, 16)-preshuffled and run aiter's FlyDSL MXFP8
     # GEMM (needs aiter with ROCm/aiter#5896) instead of the Triton group32 GEMM on the plain weight.
     SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE = EnvBool(False)
