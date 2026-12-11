@@ -444,6 +444,98 @@ def expand_block_rows(
 
 
 @triton.jit
+def _verify_rows_kernel(
+    seq_lens_ptr,
+    req_ptr,
+    ext_ptr,
+    seq_lens_out_ptr,
+    ext_out_ptr,
+    lens_out_ptr,
+    pos32_out_ptr,
+    req_out_ptr,
+    pos64_out_ptr,
+    write_loc_ptr,
+    indices_ptr,
+    lengths_ptr,
+    bs,
+    capacity,
+    QO: tl.constexpr,
+    HAS_EXT: tl.constexpr,
+    WINDOW: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    n = bs * QO
+    mask = row < n
+    r = row // QO
+    sl = tl.load(seq_lens_ptr + r, mask=mask, other=0).to(tl.int64) + QO
+    pos = sl - QO + (row % QO)
+    req = tl.load(req_ptr + r, mask=mask, other=0)
+    tl.store(lens_out_ptr + row, (pos + 1).to(tl.int32), mask=mask)
+    tl.store(pos32_out_ptr + row, pos.to(tl.int32), mask=mask)
+    tl.store(req_out_ptr + row, req, mask=mask)
+    tl.store(pos64_out_ptr + row, pos, mask=mask)
+    base = req.to(tl.int64) * capacity
+    tl.store(write_loc_ptr + row, (base + pos % capacity).to(tl.int32), mask=mask)
+    w = tl.arange(0, WINDOW)
+    seen = pos[:, None] - w[None, :]
+    idx = tl.where(seen >= 0, base[:, None] + seen % capacity, -1)
+    tl.store(indices_ptr + row[:, None] * WINDOW + w[None, :], idx.to(tl.int32), mask=mask[:, None])
+    tl.store(lengths_ptr + row, tl.minimum(pos + 1, WINDOW).to(tl.int32), mask=mask)
+    # per request: committed + draft length, and the extend length bounded by it
+    first = mask & (row % QO == 0)
+    if HAS_EXT:
+        ext = tl.load(ext_ptr + r, mask=first, other=QO).to(tl.int64)
+    else:
+        ext = tl.zeros_like(sl) + QO
+    ext = tl.maximum(tl.minimum(ext, sl), 1)
+    tl.store(seq_lens_out_ptr + r, sl.to(seq_lens_out_ptr.dtype.element_ty), mask=first)
+    tl.store(ext_out_ptr + r, ext.to(ext_out_ptr.dtype.element_ty), mask=first)
+
+
+def verify_rows(
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    extend_seq_lens: Optional[torch.Tensor],
+    num_draft: int,
+    capacity: int,
+    window: int,
+) -> Dict[str, torch.Tensor]:
+    """The target-verify metadata's row expansion in one launch. Per request: seq_lens + num_draft and the extend
+    length (extend_seq_lens or num_draft, at most that and at least 1). Per row i * num_draft + j: the causal
+    length (int32), position (int32 and int64), request slot, and its direct request-window layout over the ring
+    (write row, ``window`` read rows newest first with -1 below position 0, valid count)."""
+    assert seq_lens.dim() == req_pool_indices.dim() == 1 and seq_lens.shape == req_pool_indices.shape
+    assert seq_lens.stride(0) == 1 and req_pool_indices.stride(0) == 1
+    bs = seq_lens.shape[0]
+    n = bs * num_draft
+    device = seq_lens.device
+    has_ext = extend_seq_lens is not None and extend_seq_lens.numel() == bs
+    out = {
+        "seq_lens": torch.empty_like(seq_lens),
+        "extend_seq_lens": torch.empty_like(seq_lens),
+        "seq_lens_casual": torch.empty(n, dtype=torch.int32, device=device),
+        "positions": torch.empty(n, dtype=torch.int32, device=device),
+        "req_repeated": torch.empty(n, dtype=req_pool_indices.dtype, device=device),
+        "pos64": torch.empty(n, dtype=torch.int64, device=device),
+        "write_loc": torch.empty(n, dtype=torch.int32, device=device),
+        "indices": torch.empty((n, window), dtype=torch.int32, device=device),
+        "lengths": torch.empty(n, dtype=torch.int32, device=device),
+    }
+    if n:
+        ext = extend_seq_lens.to(device=device).contiguous() if has_ext else seq_lens
+        rows = 16
+        _verify_rows_kernel[(triton.cdiv(n, rows),)](
+            seq_lens, req_pool_indices, ext,
+            out["seq_lens"], out["extend_seq_lens"], out["seq_lens_casual"], out["positions"],
+            out["req_repeated"], out["pos64"], out["write_loc"], out["indices"], out["lengths"],
+            bs, capacity,
+            QO=num_draft, HAS_EXT=has_ext, WINDOW=window, ROWS=rows, num_warps=4,
+        )
+    return out
+
+
+@triton.jit
 def _widen_pair_kernel(a_ptr, b_ptr, oa_ptr, ob_ptr, n, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = i < n
