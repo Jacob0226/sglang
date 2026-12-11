@@ -671,6 +671,40 @@ def mega_hc_boundary_input_norm(
     return new_residual, (norm, x_quant), mixes
 
 
+def mega_hc_boundary_bf16_norm(
+    layer,
+    x,
+    residual,
+    post,
+    comb,
+    pre_prev,
+    hc_fn,
+    hc_scale,
+    hc_base,
+    norm,
+    emit_mxfp8: bool = False,
+):
+    """hc_boundary + norm in one launch; returns (new_residual, (norm, x_quant),
+    coefficients), x_quant the norm's Mxfp8Activation with emit_mxfp8, else None."""
+    new_residual, out, mixes = _mega_mhc(
+        layer,
+        x,
+        residual,
+        post,
+        comb,
+        pre_prev,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        norm,
+        "mxfp8" if emit_mxfp8 else "bf16",
+    )
+    if emit_mxfp8:
+        norm_out, q, scale = out
+        return new_residual, (norm_out, Mxfp8Activation(q, scale)), mixes
+    return new_residual, (out, None), mixes
+
+
 def mega_hc_boundary_post_attention_norm(
     layer, x, residual, post, comb, pre_prev, hc_fn, hc_scale, hc_base
 ):

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
@@ -27,6 +28,7 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     hc_boundary as make_amd_hc_boundary,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
+    mega_hc_boundary_bf16_norm,
     mega_hc_boundary_input_norm,
     mega_hc_boundary_post_attention_norm,
     moe_mhc_fusion,
@@ -578,6 +580,14 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         # The draft stages run the plain four steps: no fused post, no seams, so
         # they need nothing from `bind_next` and never hand anything forward.
         assert self.attn_hc is not None and self.ffn_hc is not None
+        if (
+            _is_gfx95_supported
+            and envs.SGLANG_HIP_DSV41_DSPARK_MEGA_MHC.get()
+            and can_use_mega_mhc(self, hidden_states, None, self.hc_attn_fn)
+        ):
+            return self._forward_hc_pre_from_prev_mega(
+                positions, hidden_states, forward_batch, prev_pre
+            )
         stats_stream = None
         if mhc.use_stats_stream(self.hc_cfg, forward_batch, hidden_states):
             stats_stream = self.hc_stats_stream
@@ -607,6 +617,61 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
             torch.cuda.current_stream().wait_stream(stats_stream)
         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
         return hidden_states, ffn_pre
+
+    def _forward_hc_pre_from_prev_mega(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        prev_pre: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The same steps through Mega-mHC: one launch builds the attention input and
+        its mixing coefficients, one applies the attention hc_post and builds the FFN's."""
+        emit_mxfp8 = getattr(self, "_draft_attn_mxfp8", None)
+        if emit_mxfp8 is None:
+            from sglang.srt.models.deepseek_common.amd.deepseek_v4_gfx95_dense import (
+                _mxfp8_consumer,
+            )
+
+            emit_mxfp8 = self._draft_attn_mxfp8 = (
+                envs.SGLANG_HIP_DSV41_DSPARK_ATTN_MXFP8_INPUT.get()
+                and _mxfp8_consumer(self.self_attn.wkv)
+                and _mxfp8_consumer(self.self_attn.wq_a)
+            )
+        residual, (x, x_quant), attn_mixes = mega_hc_boundary_bf16_norm(
+            self,
+            None,
+            hidden_states,
+            None,
+            None,
+            prev_pre,
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            self.input_layernorm,
+            emit_mxfp8=emit_mxfp8,
+        )
+        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+            x = self.self_attn(positions, x, forward_batch, x_quant=x_quant)
+        if not can_use_mega_mhc(self, residual, x, self.hc_ffn_fn):
+            residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
+            x = None
+        residual, x, ffn_mixes = mega_hc_boundary_post_attention_norm(
+            self,
+            x,
+            residual,
+            attn_mixes.post if x is not None else None,
+            attn_mixes.comb if x is not None else None,
+            attn_mixes.pre,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+        )
+        x = self._run_moe_ffn_dp_sync(
+            x, forward_batch, input_ids=None, input_ids_global=None
+        )
+        ffn_pre, ffn_post, ffn_comb = ffn_mixes.tensors()
+        return self.hc_post(x, residual, ffn_post, ffn_comb), ffn_pre
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         shape = x.shape

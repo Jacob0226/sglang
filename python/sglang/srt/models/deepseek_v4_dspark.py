@@ -268,11 +268,14 @@ class DSparkAttention(MqaAttentionBase):
         forward_batch: ForwardBatch,
         *,
         defer_all_reduce: bool = False,
+        x_quant=None,
     ) -> torch.Tensor:
         # Idle ranks have no draft KV rows or attention metadata, but still
         # participate in the shared MoE forward later in the draft stage.
         if forward_batch.forward_mode.is_idle():
             return torch.zeros_like(hidden_states)
+        # wkv and wq_a both read the same input; x_quant is it already quantized.
+        x_linear = hidden_states if x_quant is None else x_quant
 
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
@@ -309,7 +312,7 @@ class DSparkAttention(MqaAttentionBase):
             stream_kv = self.alt_streams[0]
             stream_kv.wait_stream(current_stream)
             with torch.get_device_module().stream(stream_kv):
-                kv = self.kv_proj_only(hidden_states)
+                kv = self.kv_proj_only(x_linear)
                 self._store_block_kv(
                     kv=kv,
                     positions=positions,
@@ -317,10 +320,10 @@ class DSparkAttention(MqaAttentionBase):
                     attn_backend=attn_backend,
                     pool=pool,
                 )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(x_linear, positions, q_out=q_out)
             current_stream.wait_stream(stream_kv)
         else:
-            kv = self.kv_proj_only(hidden_states)
+            kv = self.kv_proj_only(x_linear)
             self._store_block_kv(
                 kv=kv,
                 positions=positions,
@@ -328,7 +331,7 @@ class DSparkAttention(MqaAttentionBase):
                 attn_backend=attn_backend,
                 pool=pool,
             )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(x_linear, positions, q_out=q_out)
 
         if q_padded is not None:
             q = q_padded

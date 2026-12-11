@@ -1208,6 +1208,8 @@ class Envs:
     SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
     # run the Mega-mHC seams on aiter's HIP kernel instead of FlyDSL (bf16 / mxfp8 outputs)
     SGLANG_HIP_DSV41_MEGA_MHC_HIP = EnvBool(False)
+    SGLANG_HIP_DSV41_DSPARK_MEGA_MHC = EnvBool(False)
+    SGLANG_HIP_DSV41_DSPARK_ATTN_MXFP8_INPUT = EnvBool(False)
     # decode / verify attention also does the inverse RoPE and block32 wo_a mxfp8 quant
     SGLANG_HIP_DSV41_FUSED_ATTN_WO_A = EnvBool(False)
     # gfx950 V4.1 DSpark draft: keep the checkpoint's fp8 wo_a and run the target's
