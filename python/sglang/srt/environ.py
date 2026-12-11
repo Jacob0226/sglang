@@ -2390,6 +2390,9 @@ class Envs:
     # the K store launch into the attention's q MXFP8 quant (q read once); bit-equal.
     SGLANG_HIP_DSV41_Q_ROPE_QUANT = EnvBool(False)
     SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS = EnvInt(4096)
+    # V4.1 gfx950 store path: the q_lora RMSNorm + per-32 fp8 quantization runs in the K norm-rope-store
+    # launch (extra blocks) and the query RoPE moves into the attention, one launch instead of two.
+    SGLANG_HIP_DSV41_FUSED_QNORM_KSTORE = EnvBool(False)
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
